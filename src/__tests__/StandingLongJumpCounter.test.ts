@@ -112,7 +112,8 @@ describe('StandingLongJumpCounter', () => {
         counter.processFrame(longJumpLandingPose());
       }
 
-      expect(counter.getCount()).toBeGreaterThanOrEqual(0);
+      expect(counter.getCount()).toBe(1);
+      expect(counter.getDistance()).toBe(32);
     });
 
     it('仅标定不下蹲不应计数', () => {

@@ -8,12 +8,12 @@
     { "preset": "squat_bottom", "frames": 10 },
     { "preset": "standing", "frames": 5 },
     { "preset": "airborne", "frames": 10 },
-    { "preset": "long_jump_landing", "frames": 20 }
+    { "preset": "long_jump_landing", "frames": 24 }
   ],
   "expect": {
-    "minCount": 0,
-    "maxCount": 500,
+    "minCount": 1,
+    "maxCount": 1,
     "calibrated": true,
-    "finalPhaseOneOf": ["stable", "landing", "airborne", "ready", "crouch"]
+    "finalPhaseOneOf": ["stable"]
   }
 }

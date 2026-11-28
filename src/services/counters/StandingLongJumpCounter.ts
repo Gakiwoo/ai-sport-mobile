@@ -1,464 +1,71 @@
-/**
- * StandingLongJumpCounter V3
- *
- * 核心改进：
- * 1. 身体比例标定（躯干长度 → 像素/厘米换算）
- * 2. 完整状态机（idle → ready → crouch → takeoff → airborne → landing → stable）
- * 3. 多信号融合检测（膝盖角度 + 髋部Y + 脚踝水平位移）
- * 4. Kalman滤波平滑关键点
- * 5. 起跳动作反馈（蹲深不足、落地重心、动作标准度）
- */
-
-import { Pose } from '../../types';
-import { ExerciseFeedback } from '../../types';
+import { StandingLongJumpCounter as SharedJudge, toLongJumpPose } from '@ai-sport/core';
+import type { JumpMatCalibration, JumpContactObservation } from '@ai-sport/core';
+import type { Pose } from '../../types';
 import { ExerciseCounter } from '../ExerciseCounter';
-import { POSE_MIN_SCORE } from '../../constants/exerciseConfig';
-import { KalmanFilter1D, SlidingWindow } from '../../utils/filters';
 
-// ── 跳远阶段 ──
-type JumpPhase = 'idle' | 'ready' | 'crouch' | 'takeoff' | 'airborne' | 'landing' | 'stable';
-
-// ── 标定结果 ──
-interface CalibrationResult {
-  calibrated: boolean;
-  torsoLengthPx: number; // 躯干像素长度
-  pixelsPerCm: number; // 像素/厘米
-  shoulderWidthPx: number; // 肩宽像素
-  userHeightCm: number; // 用户身高（cm）
-  startAnkleX: number; // 起跳脚踝 X（像素）
-}
-
+/** Pixel-space camera adapter. All judging and measurement live in @ai-sport/core. */
 export class StandingLongJumpCounter extends ExerciseCounter {
-  // ── 标定 ──
-  private calibration: CalibrationResult = {
-    calibrated: false,
-    torsoLengthPx: 0,
-    pixelsPerCm: 0,
-    shoulderWidthPx: 0,
-    userHeightCm: 170, // 默认 170cm
-    startAnkleX: 0,
-  };
-  private stabilityWindow = new SlidingWindow(30);
-  private calibrationRequired = true;
-
-  // ── 滤波器 ──
-  private kneeAngleFilter = new KalmanFilter1D(0.01, 0.08);
-  private ankleXFilter = new KalmanFilter1D(0.005, 0.03);
-  private ankleYFilter = new KalmanFilter1D(0.005, 0.03);
-
-  // ── 状态机 ──
-  private phase: JumpPhase = 'idle';
-  private phaseFrameCount = 0;
-  private lastPhase: JumpPhase = 'idle';
-
-  // ── 动作检测 ──
-  private crouchMaxDepth = 0; // 下蹲最深处
-  private crouchKneeMin = 180; // 蹲下时最小膝盖角度
-  private takeoffAnkleX = 0; // 起跳瞬间脚踝 X
-  private takeoffAnkleY = 0; // 起跳瞬间脚踝 Y
-  private maxAirborneY = 0; // 腾空最高点（Y 最小值）
-  private landingAnkleX = 0; // 落地脚踝 X
-  private landingAnkleY = 0; // 落地脚踝 Y
-  private peakDistancePx = 0; // 最大水平位移（像素）
-  private jumpDistanceCm = 0; // 最终距离（厘米）
-  private jumpCount = 0; // 完成次数（跳远属测量型运动，count 字段存次数而非距离）
-
-  // ── 配置 ──
-  private readonly CROUCH_ANGLE_THRESHOLD = 100; // 膝盖角 < 此值判定蹲下
-  private readonly TAKEOFF_ANGLE_THRESHOLD = 140; // 膝盖角 > 此值判定起跳
-  private readonly AIRBORNE_Y_THRESHOLD = 15; // 脚踝Y上升超过此像素判定腾空
-  private readonly LANDING_STABLE_FRAMES_30FPS = 15; // 落地后需要稳定帧数
-  private readonly CALIBRATION_READY_FRAMES_30FPS = 25; // 稳定校准确认帧数
-  private readonly CROUCH_TO_TAKEOFF_FRAMES_30FPS = 5; // 下蹲后起跳确认帧数
-  private readonly TAKEOFF_TIMEOUT_FRAMES_30FPS = 15; // 起跳阶段超时帧数
-  private readonly LANDING_FEEDBACK_FRAMES_30FPS = 5; // 落地反馈等待帧数
-  private readonly MIN_DISTANCE_PX = 20; // 最小有效位移像素
-  private readonly STABLE_VARIANCE_THRESHOLD = 5; // 方差阈值（判定稳定站立）
-  private readonly STABLE_TO_READY_FRAMES_30FPS = 45; // stable 后自动回到 ready 的帧数（~1.5s）
-
-  // ── 用户身高（可通过 setter 设置）──
-  private _userHeightCm = 170;
+  private readonly judge = new SharedJudge();
 
   protected onFrameIntervalChanged(): void {
-    this.resizeTimingWindows();
+    this.judge.setFrameInterval(this.frameIntervalMs);
   }
-
-  private resizeTimingWindows(): void {
-    this.stabilityWindow.resize(this.framesAt30Fps(30));
+  processFrame(pose: Pose, contacts: JumpContactObservation[] = []): void {
+    this.totalFrames++;
+    this.judge.processFrame(toLongJumpPose(pose, 'pixels'), contacts);
+    this.count = this.judge.getCount();
+    this.lastState = this.judge.getPhase();
+    this.invalidCount = this.judge.getDebugState().metrics.invalidCount ?? 0;
   }
-
-  setUserHeight(heightCm: number): void {
-    this._userHeightCm = Math.max(100, Math.min(220, heightCm));
-    this.calibration.userHeightCm = this._userHeightCm;
-    if (this.calibration.calibrated) {
-      this.recalculatePixelsPerCm();
-    }
+  reset(): void {
+    super.reset();
+    this.judge.reset();
+    this.onFrameIntervalChanged();
   }
-
+  setUserHeight(cm: number): void {
+    this.judge.setUserHeight(cm);
+  }
   getUserHeight(): number {
-    return this._userHeightCm;
+    return this.judge.getUserHeight();
   }
-
   getDistance(): number {
-    return Math.round(this.jumpDistanceCm);
+    return this.judge.getDistance();
   }
-
-  getPhase(): JumpPhase {
-    return this.phase;
-  }
-
-  /** 测量型运动：返回跳远距离 (cm) */
   getResultValue(): number {
-    return Math.round(this.jumpDistanceCm);
+    return this.getDistance();
   }
-
   getResultUnit(): string {
     return 'cm';
   }
-
-  /** 跳远不适合计算"次/分钟"速率 */
   getRate(): number {
     return 0;
   }
-
+  getPhase(): string {
+    return this.judge.getPhase();
+  }
   isCalibrated(): boolean {
-    return this.calibration.calibrated;
+    return this.judge.isCalibrated();
   }
-
-  getCalibrationInfo(): CalibrationResult {
-    return { ...this.calibration };
+  getCalibrationInfo() {
+    return this.judge.getCalibrationInfo();
   }
-
-  reset(): void {
-    super.reset();
-    this.resizeTimingWindows();
-    this.phase = 'idle';
-    this.phaseFrameCount = 0;
-    this.lastPhase = 'idle';
-    this.crouchMaxDepth = 0;
-    this.crouchKneeMin = 180;
-    this.takeoffAnkleX = 0;
-    this.takeoffAnkleY = 0;
-    this.maxAirborneY = Infinity;
-    this.landingAnkleX = 0;
-    this.landingAnkleY = 0;
-    this.peakDistancePx = 0;
-    this.jumpDistanceCm = 0;
-    this.jumpCount = 0;
-    this.stabilityWindow.clear();
-    this.calibrationRequired = true;
-    this.calibration.calibrated = false;
-    this.kneeAngleFilter.reset(180);
-    this.ankleXFilter.reset(0.5);
-    this.ankleYFilter.reset(0.8);
+  getMeasurementMode(): string {
+    return this.judge.getMeasurementMode();
   }
-
-  processFrame(pose: Pose): void {
-    // ── 获取关键点 ──
-    const leftShoulder = this.getKeypoint(pose, 'left_shoulder');
-    const rightShoulder = this.getKeypoint(pose, 'right_shoulder');
-    const leftHip = this.getKeypoint(pose, 'left_hip');
-    const rightHip = this.getKeypoint(pose, 'right_hip');
-    const leftKnee = this.getKeypoint(pose, 'left_knee');
-    const rightKnee = this.getKeypoint(pose, 'right_knee');
-    const leftAnkle = this.getKeypoint(pose, 'left_ankle');
-    const rightAnkle = this.getKeypoint(pose, 'right_ankle');
-
-    if (
-      !leftShoulder ||
-      !rightShoulder ||
-      !leftHip ||
-      !rightHip ||
-      !leftKnee ||
-      !rightKnee ||
-      !leftAnkle ||
-      !rightAnkle
-    )
-      return;
-
-    const minScore = POSE_MIN_SCORE;
-    if (
-      [
-        leftShoulder,
-        rightShoulder,
-        leftHip,
-        rightHip,
-        leftKnee,
-        rightKnee,
-        leftAnkle,
-        rightAnkle,
-      ].some((kp) => (kp.score || 0) < minScore)
-    )
-      return;
-
-    // ── 计算中值 ──
-    const shoulderMidY = (leftShoulder.y + rightShoulder.y) / 2;
-    const hipMidY = (leftHip.y + rightHip.y) / 2;
-    const ankleMidX = (leftAnkle.x + rightAnkle.x) / 2;
-    const ankleMidY = (leftAnkle.y + rightAnkle.y) / 2;
-
-    const shoulderWidth = Math.abs(leftShoulder.x - rightShoulder.x);
-    const torsoLength = Math.abs(shoulderMidY - hipMidY);
-
-    // ── 计算角度 ──
-    const leftKneeAngle = this.calculateAngle(pose, 'left_hip', 'left_knee', 'left_ankle');
-    const rightKneeAngle = this.calculateAngle(pose, 'right_hip', 'right_knee', 'right_ankle');
-    if (leftKneeAngle === null || rightKneeAngle === null) return;
-
-    const avgKneeAngle = (leftKneeAngle + rightKneeAngle) / 2;
-
-    // ── 滤波 ──
-    const smoothKneeAngle = this.kneeAngleFilter.filter(avgKneeAngle);
-    const smoothAnkleX = this.ankleXFilter.filter(ankleMidX);
-    const smoothAnkleY = this.ankleYFilter.filter(ankleMidY);
-
-    // ── 自动标定（idle 阶段）──
-    if (this.calibrationRequired) {
-      this.stabilityWindow.push(torsoLength);
-
-      if (this.stabilityWindow.size >= this.framesAt30Fps(this.CALIBRATION_READY_FRAMES_30FPS)) {
-        const variance = this.stabilityWindow.variance();
-        if (variance < this.STABLE_VARIANCE_THRESHOLD && torsoLength > 30) {
-          // 用户稳定站立，执行标定
-          this.calibration.torsoLengthPx = this.stabilityWindow.mean();
-          this.calibration.shoulderWidthPx = shoulderWidth;
-          this.calibration.userHeightCm = this._userHeightCm;
-          this.calibration.startAnkleX = ankleMidX;
-          this.recalculatePixelsPerCm();
-          this.calibration.calibrated = true;
-          this.calibrationRequired = false;
-          this.phase = 'ready';
-          this.lastState = 'ready';
-          this.lastPhase = 'ready';
-        }
-      }
-      return;
-    }
-
-    // ── 状态机驱动 ──
-    this.phaseFrameCount++;
-
-    switch (this.phase) {
-      case 'ready':
-        this.handleReady(smoothKneeAngle, smoothAnkleX, smoothAnkleY);
-        break;
-      case 'crouch':
-        this.handleCrouch(smoothKneeAngle, smoothAnkleX, smoothAnkleY);
-        break;
-      case 'takeoff':
-        this.handleTakeoff(smoothKneeAngle, smoothAnkleX, smoothAnkleY);
-        break;
-      case 'airborne':
-        this.handleAirborne(smoothAnkleX, smoothAnkleY);
-        break;
-      case 'landing':
-        this.handleLanding(smoothKneeAngle, smoothAnkleX, smoothAnkleY);
-        break;
-      case 'stable':
-        // 帧计数器替代 setTimeout：稳定展示后自动回到 ready
-        if (this.phaseFrameCount >= this.framesAt30Fps(this.STABLE_TO_READY_FRAMES_30FPS)) {
-          this.transitionTo('ready');
-        }
-        break;
-    }
-
-    // 持续追踪最大水平位移
-    if (this.calibration.calibrated && this.phase !== 'idle') {
-      const displacement = Math.abs(smoothAnkleX - this.calibration.startAnkleX);
-      if (displacement > this.peakDistancePx) {
-        this.peakDistancePx = displacement;
-      }
-    }
+  needsReview(): boolean {
+    return this.judge.needsReview();
   }
-
-  // ── 状态处理 ──
-
-  private handleReady(kneeAngle: number, _ankleX: number, _ankleY: number): void {
-    if (kneeAngle < this.CROUCH_ANGLE_THRESHOLD) {
-      this.transitionTo('crouch');
-    }
+  /** Calibration and contour points use normalized image coordinates, like the shared judge. */
+  setMatCalibration(calibration: JumpMatCalibration): void {
+    this.judge.setMatCalibration(calibration);
   }
-
-  private handleCrouch(kneeAngle: number, ankleX: number, _ankleY: number): void {
-    // 记录蹲下最深
-    if (kneeAngle < this.crouchKneeMin) {
-      this.crouchKneeMin = kneeAngle;
-    }
-
-    // 检测起身 → 起跳
-    if (
-      kneeAngle > this.TAKEOFF_ANGLE_THRESHOLD &&
-      this.phaseFrameCount > this.framesAt30Fps(this.CROUCH_TO_TAKEOFF_FRAMES_30FPS)
-    ) {
-      this.transitionTo('takeoff');
-      this.takeoffAnkleX = ankleX;
-      this.takeoffAnkleY = _ankleY;
-      this.maxAirborneY = Infinity;
-    }
+  clearMatCalibration(): void {
+    this.judge.clearMatCalibration();
   }
-
-  private handleTakeoff(_kneeAngle: number, _ankleX: number, ankleY: number): void {
-    // 脚踝 Y 显著上升 → 进入腾空
-    if (this.takeoffAnkleY - ankleY > this.AIRBORNE_Y_THRESHOLD) {
-      this.transitionTo('airborne');
-    }
-    // 超时未进入腾空，退回 crouch
-    if (this.phaseFrameCount > this.framesAt30Fps(this.TAKEOFF_TIMEOUT_FRAMES_30FPS)) {
-      this.transitionTo('crouch');
-    }
+  getFeedback() {
+    return this.judge.getFeedback();
   }
-
-  private handleAirborne(ankleX: number, ankleY: number): void {
-    // 追踪腾空最高点
-    if (ankleY < this.maxAirborneY) {
-      this.maxAirborneY = ankleY;
-    }
-
-    // 脚踝 Y 回落到接近起跳高度 → 进入落地
-    if (ankleY > this.takeoffAnkleY - this.AIRBORNE_Y_THRESHOLD * 0.5) {
-      this.landingAnkleX = ankleX;
-      this.landingAnkleY = ankleY;
-      this.transitionTo('landing');
-    }
-  }
-
-  private handleLanding(_kneeAngle: number, ankleX: number, ankleY: number): void {
-    this.landingAnkleX = ankleX;
-    this.landingAnkleY = ankleY;
-
-    // 稳定后记录结果
-    if (this.phaseFrameCount >= this.framesAt30Fps(this.LANDING_STABLE_FRAMES_30FPS)) {
-      this.recordJump();
-      this.transitionTo('stable');
-
-      // 准备下一次跳跃：更新起始位置
-      this.calibration.startAnkleX = ankleX;
-    }
-  }
-
-  private transitionTo(newPhase: JumpPhase): void {
-    this.lastPhase = this.phase;
-    this.phase = newPhase;
-    this.phaseFrameCount = 0;
-    this.lastState = newPhase;
-  }
-
-  private recordJump(): void {
-    if (!this.calibration.calibrated) return;
-
-    // 计算水平位移（像素）
-    const horizontalPx = Math.abs(this.landingAnkleX - this.takeoffAnkleX);
-
-    // 只记录有效跳远（位移足够大）
-    if (horizontalPx < this.MIN_DISTANCE_PX) return;
-
-    // 像素 → 厘米
-    const distanceCm = horizontalPx / this.calibration.pixelsPerCm;
-
-    // 合理性检查：立定跳远一般在 80cm ~ 350cm 之间
-    if (distanceCm < 50 || distanceCm > 400) return;
-
-    this.jumpDistanceCm = distanceCm;
-    // 修复：count 字段存完成次数，不存距离；距离通过 exerciseResult.distanceCm 传递
-    this.jumpCount++;
-    this.count = this.jumpCount;
-
-    // 重置动作参数，准备下一次
-    this.crouchMaxDepth = 0;
-    this.crouchKneeMin = 180;
-    this.peakDistancePx = 0;
-  }
-
-  private recalculatePixelsPerCm(): void {
-    // 躯干长度 ≈ 身高 × 29%（肩峰到髋关节的骨骼测量均值）
-    const TORSO_HEIGHT_RATIO = 0.29;
-    const expectedTorsoCm = this.calibration.userHeightCm * TORSO_HEIGHT_RATIO;
-    this.calibration.pixelsPerCm = this.calibration.torsoLengthPx / expectedTorsoCm;
-  }
-
-  getFeedback(_pose?: Pose): ExerciseFeedback | null {
-    switch (this.phase) {
-      case 'ready':
-        return null; // 等待中，不需要反馈
-
-      case 'crouch': {
-        // 检查蹲深是否足够
-        if (this.crouchKneeMin > 110) {
-          return {
-            type: 'warning',
-            message: '下蹲更深一些，蓄力更充分',
-          };
-        }
-        return null;
-      }
-
-      case 'takeoff':
-        return {
-          type: 'success',
-          message: '起跳！',
-        };
-
-      case 'airborne':
-        return {
-          type: 'success',
-          message: '腾空中...',
-        };
-
-      case 'landing': {
-        // 检查落地质量
-        const landingQuality = this.assessLanding();
-        return landingQuality;
-      }
-
-      case 'stable': {
-        if (this.jumpDistanceCm > 0) {
-          const dist = Math.round(this.jumpDistanceCm);
-          let qualityMsg: string;
-          if (dist >= 200) qualityMsg = '非常出色！';
-          else if (dist >= 150) qualityMsg = '不错的成绩！';
-          else qualityMsg = '继续加油！';
-          return {
-            type: 'success',
-            message: `${dist}cm ${qualityMsg}`,
-          };
-        }
-        return null;
-      }
-
-      default:
-        if (!this.calibration.calibrated) {
-          return {
-            type: 'warning',
-            message: '请站稳，系统正在标定...',
-          };
-        }
-        return null;
-    }
-  }
-
-  private assessLanding(): ExerciseFeedback | null {
-    // 检查是否双脚落地（用起跳和落地的水平距离差异判断）
-    if (this.phaseFrameCount < this.framesAt30Fps(this.LANDING_FEEDBACK_FRAMES_30FPS)) {
-      return null; // 还在落地过程中
-    }
-
-    const dist = Math.round(this.jumpDistanceCm);
-
-    // 落地稳定性反馈
-    if (dist < 80 && dist > 0) {
-      return {
-        type: 'warning',
-        message: '蹬地力量不足，注意摆臂配合',
-      };
-    }
-
-    if (dist >= 180) {
-      return {
-        type: 'success',
-        message: '完美落地！' + dist + 'cm',
-      };
-    }
-
-    return null;
+  protected getKeyMetrics(): Record<string, number> {
+    return this.judge.getDebugState().metrics;
   }
 }

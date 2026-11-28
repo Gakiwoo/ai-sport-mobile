@@ -1,6 +1,13 @@
 import { MEDIAPIPE_POSE_HTML } from '../mediapipe/loadPoseHtml';
+import { KEYPOINT_NAMES } from '@ai-sport/core';
 
 describe('assets/mediapipe/pose.html', () => {
+  it('maps all 33 landmarks to their actual MediaPipe names', () => {
+    const match = MEDIAPIPE_POSE_HTML.match(/var KEYPOINT_NAMES = \[([\s\S]*?)\];/);
+    expect(match).not.toBeNull();
+    const names = [...match![1].matchAll(/'([^']+)'/g)].map((value) => value[1]);
+    expect(names).toEqual([...KEYPOINT_NAMES]);
+  });
   it('loads as non-empty WebView document', () => {
     expect(MEDIAPIPE_POSE_HTML.length).toBeGreaterThan(1000);
     expect(MEDIAPIPE_POSE_HTML).toMatch(/^<!DOCTYPE html>/);

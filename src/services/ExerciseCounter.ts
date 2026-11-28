@@ -97,9 +97,9 @@ export abstract class ExerciseCounter {
   }
 
   processFrameResult(pose: Pose): ExerciseFrameResult {
-    const previousValue = this.getResultValue();
+    const previousValue = this.getCount();
     this.processFrame(pose);
-    const resultValue = this.getResultValue();
+    const resultValue = this.getCount();
     const countDelta = Math.max(0, resultValue - previousValue);
     const feedback = this.getFeedback(pose);
 
